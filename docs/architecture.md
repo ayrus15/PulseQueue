@@ -101,8 +101,9 @@ sequenceDiagram
    update (see [ADR 0003](decisions/0003-worker-claim-and-lease.md)).
 6. The worker runs the registered handler, then records success,
    retryable failure (re-queued with backoff), permanent failure, or
-   dead-letter (retries exhausted) — always as a conditional update
-   guarded by `lease_owner`.
+   dead-letter (retries exhausted). It renews its lease while the
+   handler runs, and can only record an outcome for a claim it still
+   holds.
 7. Metrics and structured logs record the outcome at every step above.
 
 ## Task state machine

@@ -26,7 +26,7 @@ this file.
 | Dead letter tasks can be inspected | Yes | `GET /api/v1/dead-letters`, admin-token protected; live-demonstrated in `docs/demoScript.md` section 3 |
 | Worker failure recovery is tested | Yes | `tests/integration/test_lease_recovery.py`; live-demonstrated against a real worker process in `docs/operationsRunbook.md`'s "Failure recovery walkthrough" |
 | Task state transitions are enforced | Yes | `src/pulsequeue/domain/stateMachine.py`, exhaustively unit tested (every allowed pair, a sample of disallowed ones) |
-| Unit, integration, concurrency, and recovery tests exist | Yes | 214 tests total as of this file's last edit (`tests/unit/`, `tests/integration/`) - check README.md's status line for the current count; concurrency: `test_task_listing.py::testCancelRacingWithClaimNeverCancelsAClaimedTask`, `test_idempotency.py`'s concurrent-submission test |
+| Unit, integration, concurrency, and recovery tests exist | Yes | 225 tests total as of this file's last edit (`tests/unit/`, `tests/integration/`) - check README.md's status line for the current count; concurrency: `test_task_listing.py::testCancelRacingWithClaimNeverCancelsAClaimedTask`, `test_idempotency.py`'s concurrent-submission test |
 | CI runs tests and quality checks | Yes | `.github/workflows/ci.yml`: ruff lint, ruff format check, mypy --strict, import check, pip-audit, full suite with coverage gate - see the badge at the top of README.md |
 | Metrics and structured logs are available | Yes | `GET /metrics`; `docs/operationsRunbook.md`'s "Reading `/metrics`" and "Reading structured logs" |
 | Benchmark methodology and results are documented | Yes | `benchmarks/README.md`, `benchmarks/results/` - 2 real scenarios, 1 vs. 4 worker processes |

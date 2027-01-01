@@ -17,18 +17,28 @@ from pulsequeue.persistence.repositories import TaskAttemptRepository, TaskRepos
 
 logger = logging.getLogger(__name__)
 
+MAX_RECOVERIES_PER_PASS = 50
+
 
 async def recoverExpiredLeases(session: AsyncSession, now: datetime) -> list[uuid.UUID]:
-    """Recover every task whose lease has expired, as of ``now``.
+    """Recover tasks whose lease has expired, as of ``now``, up to
+    ``MAX_RECOVERIES_PER_PASS``.
+
+    One task per transaction: its row stays locked from the moment it is
+    found until it is requeued, so its worker cannot renew or complete it
+    in between.
 
     Returns the recovered task IDs (empty if none were found).
     """
     taskRepository = TaskRepository(session)
     attemptRepository = TaskAttemptRepository(session)
 
-    expiredTasks = await taskRepository.findExpiredLeaseTasks(now)
     recoveredIds: list[uuid.UUID] = []
-    for task in expiredTasks:
+    while len(recoveredIds) < MAX_RECOVERIES_PER_PASS:
+        expiredTasks = await taskRepository.findExpiredLeaseTasks(now, batchSize=1)
+        if not expiredTasks:
+            break
+        task = expiredTasks[0]
         # totalAttemptCount, matching what worker.py actually passed to
         # startAttempt - attemptCount would be wrong for a task that was
         # ever requeued from dead_letter (see worker.py's own comment).

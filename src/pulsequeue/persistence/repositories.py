@@ -17,7 +17,7 @@ from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from pulsequeue.domain.errors import IdempotencyConflictError, TaskNotFoundError
+from pulsequeue.domain.errors import IdempotencyConflictError, LeaseLostError, TaskNotFoundError
 from pulsequeue.domain.idempotency import computeRequestFingerprint
 from pulsequeue.domain.models import AttemptOutcome, TaskStatus
 from pulsequeue.domain.retryPolicy import computeRetryDelaySeconds
@@ -289,6 +289,10 @@ class TaskRepository:
         """Tasks stuck ``running`` past their lease - the worker that
         claimed them is presumed dead (ADR 0003). ``FOR UPDATE SKIP LOCKED``
         so concurrent recovery passes never double-process the same row.
+
+        The row locks last until the caller's next commit, which keeps a
+        late renewal or completion from slipping in before
+        ``applyLeaseExpired``.
         """
         statement = (
             select(TaskRecord)
@@ -296,6 +300,7 @@ class TaskRepository:
             .where(TaskRecord.leaseExpiresAt < now)
             .limit(batchSize)
             .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
         )
         return list((await self._session.execute(statement)).scalars().all())
 
@@ -311,9 +316,54 @@ class TaskRepository:
         task.updatedAt = now
         await self._session.commit()
 
+    async def renewLease(self, claim: TaskRecord, leaseSeconds: int) -> bool:
+        """Extend the lease on ``claim``; False if the claim is no longer held.
+
+        ``claim`` is the record ``claimNextTasks`` returned. Its owner and
+        ``totalAttemptCount`` together identify one claim: the owner alone
+        is not enough, because every claim loop in a process shares one
+        worker ID and could re-claim the same task.
+        """
+        now = datetime.now(UTC)
+        renewedId = await self._session.scalar(
+            sa_update(TaskRecord)
+            .where(
+                TaskRecord.id == claim.id,
+                TaskRecord.status == TaskStatus.RUNNING.value,
+                TaskRecord.leaseOwner == claim.leaseOwner,
+                TaskRecord.totalAttemptCount == claim.totalAttemptCount,
+            )
+            .values(leaseExpiresAt=now + timedelta(seconds=leaseSeconds), updatedAt=now)
+            .returning(TaskRecord.id)
+            .execution_options(synchronize_session=False)
+        )
+        await self._session.commit()
+        return renewedId is not None
+
+    async def _lockHeldClaim(self, claim: TaskRecord) -> TaskRecord:
+        """Lock and return the current row for ``claim``, or raise
+        LeaseLostError if that claim is no longer the task's current one.
+        """
+        task = await self._session.scalar(
+            select(TaskRecord)
+            .where(
+                TaskRecord.id == claim.id,
+                TaskRecord.status == TaskStatus.RUNNING.value,
+                TaskRecord.leaseOwner == claim.leaseOwner,
+                TaskRecord.totalAttemptCount == claim.totalAttemptCount,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if task is None:
+            raise LeaseLostError(claim.id)
+        return task
+
     async def recordSuccess(
-        self, task: TaskRecord, result: dict[str, object], completedAt: datetime
+        self, claim: TaskRecord, result: dict[str, object], completedAt: datetime
     ) -> None:
+        """Complete the task, or raise LeaseLostError if ``claim`` is stale."""
+        task = await self._lockHeldClaim(claim)
         task.status = applyTransition(TaskStatus(task.status), TaskEvent.HANDLER_SUCCEEDED)
         task.result = result
         task.completedAt = completedAt
@@ -324,7 +374,7 @@ class TaskRepository:
 
     async def recordFailure(
         self,
-        task: TaskRecord,
+        claim: TaskRecord,
         errorCode: str,
         errorMessage: str,
         failedAt: datetime,
@@ -340,7 +390,10 @@ class TaskRepository:
         - otherwise -> back to ``queued``, with bounded exponential
           backoff plus jitter (``domain/retryPolicy.py``) before it's
           eligible to be claimed again.
+
+        Raises LeaseLostError, changing nothing, if ``claim`` is stale.
         """
+        task = await self._lockHeldClaim(claim)
         task.lastErrorCode = errorCode
         task.lastErrorMessage = errorMessage
         task.updatedAt = failedAt
@@ -397,12 +450,22 @@ class TaskAttemptRepository:
         errorCode: str | None = None,
         errorMessage: str | None = None,
     ) -> None:
+        self._applyOutcome(attempt, outcome, endedAt, errorCode, errorMessage)
+        await self._session.commit()
+
+    @staticmethod
+    def _applyOutcome(
+        attempt: TaskAttemptRecord,
+        outcome: AttemptOutcome,
+        endedAt: datetime,
+        errorCode: str | None = None,
+        errorMessage: str | None = None,
+    ) -> None:
         attempt.endedAt = endedAt
         attempt.outcome = outcome.value
         attempt.errorCode = errorCode
         attempt.errorMessage = errorMessage
         attempt.durationMs = int((endedAt - attempt.startedAt).total_seconds() * 1000)
-        await self._session.commit()
 
     async def closeOrphanedAttempt(
         self, taskId: uuid.UUID, attemptNumber: int, endedAt: datetime
@@ -412,17 +475,23 @@ class TaskAttemptRepository:
         ``finishAttempt`` itself. A no-op if there isn't one (e.g. the
         worker finished and committed just as the lease was being
         recovered) - recovery never overwrites a real outcome.
+
+        Does not commit: the caller commits it together with the task's
+        own change, so the two can never disagree.
         """
         attempt = await self._session.scalar(
-            select(TaskAttemptRecord).where(
+            select(TaskAttemptRecord)
+            .where(
                 TaskAttemptRecord.taskId == taskId,
                 TaskAttemptRecord.attemptNumber == attemptNumber,
                 TaskAttemptRecord.outcome.is_(None),
             )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if attempt is None:
             return
-        await self.finishAttempt(
+        self._applyOutcome(
             attempt,
             AttemptOutcome.LEASE_EXPIRED,
             endedAt=endedAt,

@@ -24,22 +24,28 @@ still be running.
   `SKIP LOCKED` means a second worker's concurrent claim simply skips
   rows already locked by the first, so no two workers can claim the same
   row.
-- While executing, a worker periodically **renews** its lease
-  (`lease_expires_at = now() + :leaseSeconds`) with an `UPDATE ... WHERE
-  id = :taskId AND lease_owner = :workerId`. The `WHERE lease_owner =
-  :workerId` guard means a worker whose lease already expired and was
-  reclaimed by someone else fails to renew (0 rows updated) and must
-  stop working on the task.
+- A claim is identified by `lease_owner` **and** `total_attempt_count`
+  together. The owner alone is not enough: every claim loop in a process
+  shares one `workerId`, so a process could re-claim a task that one of
+  its own loops had lost. `total_attempt_count` goes up on every claim
+  and never repeats for a task.
+- While executing, a worker **renews** its lease every third of its
+  duration with an `UPDATE` that only matches a `running` row still
+  holding that claim. If no row matches, the claim is gone: the worker
+  cancels the handler and abandons the attempt. Renewal errors are
+  retried, but if none succeeds before the lease runs out, the worker
+  stops in the same way.
 - Every write a worker makes to a task's terminal state (`succeeded`,
   `failed`, `queued` for retry, `dead_letter`) is guarded the same way:
-  `UPDATE tasks SET ... WHERE id = :taskId AND lease_owner = :workerId`.
-  A stale worker's write therefore affects zero rows instead of
-  overwriting a newer worker's result.
+  it first locks the row with `SELECT ... FOR UPDATE`, matching on that
+  claim. A stale worker finds no row and raises `LeaseLostError` instead
+  of overwriting a newer worker's result.
 - A separate, simple recovery check (run from the same poll loop) finds
   rows where `status = 'running' AND lease_expires_at < now()` and
   resets them to `queued` (incrementing nothing — the original worker's
   attempt record is closed out as `lease_expired`), making them eligible
-  for a new claim.
+  for a new claim. Each task is recovered in one transaction that holds
+  its row lock throughout, so a late completion cannot slip in between.
 
 ## Consequences
 
@@ -52,6 +58,10 @@ still be running.
   This is documented in [`docs/threatModel.md`](../threatModel.md) and
   in the API docs; handlers are expected to be idempotent where that
   matters (see ADR 0004).
+- Renewal runs on the same event loop as the handler. A handler that
+  blocks the loop (CPU-bound or synchronous I/O) also blocks renewal, so
+  its lease can still expire and the task can run again. The ownership
+  check still keeps its late result from being recorded.
 - Lease duration is a trade-off: too short reclaims live tasks from
   slow-but-healthy workers; too long delays recovery from a real crash.
   Default is configurable (`PULSEQUEUE_WORKER_LEASE_SECONDS`).

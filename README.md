@@ -25,7 +25,7 @@ could crash the worker on an attempt-numbering collision, see
 `src/pulsequeue/persistence/models.py`'s `totalAttemptCount` for the
 fix - and the live deployment linked above, itself how several real,
 now-documented deployment gotchas were actually found
-(`docs/deployment.md`). **214 tests pass (94.65% coverage)** - this is
+(`docs/deployment.md`). **225 tests pass (94.78% coverage)** - this is
 the current, authoritative figure; every other count in this file is
 intentionally historical, labeled with the phase it was measured at -
 confirmed on GitHub Actions' own runners, including a dependency
@@ -191,7 +191,7 @@ pytest --cov=pulsequeue --cov-report=term-missing   # with coverage, like CI
 Integration tests need a real PostgreSQL database and **skip cleanly**
 (not fail) if one isn't reachable, printing the exact command to set one
 up. Verified against a real local PostgreSQL 18 + Redis 8, and
-confirmed again on GitHub's own runners via CI (214 tests, 94.65%
+confirmed again on GitHub's own runners via CI (225 tests, 94.78%
 coverage, 0 failures - unit, API integration, task claiming/concurrency
 (including a real cancel-vs-claim race and a real concurrent-duplicate-
 idempotency-submission test), worker end-to-end, lease recovery,
@@ -214,7 +214,7 @@ pytest
 push to `main` and every pull request: `ruff check`, `ruff format
 --check`, `mypy --strict`, an import sanity check, then the full test
 suite with coverage against real `postgres:18`/`redis:8` service
-containers (`--cov-fail-under=85`, comfortably below the 94.65% this
+containers (`--cov-fail-under=85`, comfortably below the 94.78% this
 suite actually measures), and now also a `pip-audit` dependency
 vulnerability scan (Phase 8). Coverage XML is uploaded as a build
 artifact. See the badge at the top of this file for current status.
@@ -410,7 +410,7 @@ deliberately left out of this project's 9 phases:
 Test/coverage figures in this table are **point-in-time** - exactly
 what that phase measured the day it was completed, not updated
 retroactively as later phases added more tests. For the current count,
-see the status line at the top of this file (214 tests, 94.65%
+see the status line at the top of this file (225 tests, 94.78%
 coverage) - that is the only number meant to answer "how many tests
 does this have right now."
 

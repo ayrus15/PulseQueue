@@ -15,15 +15,17 @@ import logging
 import signal
 import socket
 import uuid
+from collections.abc import Coroutine
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from pulsequeue.core.config import Settings, getSettings
 from pulsequeue.core.loggingConfig import configureLogging
-from pulsequeue.domain.errors import PermanentTaskError
+from pulsequeue.domain.errors import LeaseLostError, PermanentTaskError
 from pulsequeue.domain.models import AttemptOutcome
 from pulsequeue.domain.taskTypes import validatePayload
 from pulsequeue.persistence.database import createEngine, createSessionFactory
@@ -34,6 +36,10 @@ from pulsequeue.recovery.leaseRecovery import recoverExpiredLeases
 from pulsequeue.workers.registry import HandlerFunc, buildHandlerRegistry, getHandler
 
 logger = logging.getLogger(__name__)
+
+LEASE_RENEWALS_PER_LEASE = 3
+"""Renewing this often lets a failed renewal be retried before the lease
+runs out."""
 
 
 class Worker:
@@ -137,14 +143,17 @@ class Worker:
             )
         if not claimed:
             return False
-        await self._processTask(claimed[0].id)
+        await self._processTask(claimed[0])
         return True
 
-    async def _processTask(self, taskId: uuid.UUID) -> None:
+    async def _processTask(self, task: TaskRecord) -> None:
+        """Run one claimed task. ``task`` is the record returned by the
+        claim itself, never re-read: it identifies the claim that every
+        later write must still hold (ADR 0003).
+        """
         async with self._sessionFactory() as session:
             taskRepository = TaskRepository(session)
             attemptRepository = TaskAttemptRepository(session)
-            task = await taskRepository.getTaskById(taskId)
 
             startedAt = datetime.now(UTC)
             # totalAttemptCount, not attemptCount: attempt_number must
@@ -168,24 +177,98 @@ class Worker:
             logger.info("Processing task", extra=logContext)
 
             try:
-                payloadModel = validatePayload(task.taskType, task.payload)
-                handler = getHandler(self._handlerRegistry, task.taskType)
-                # Bounds a single handler invocation so a hung handler can
-                # never occupy this claim loop forever - a different
-                # safety net from the lease (ADR 0003), which protects
-                # against a dead *worker*, not a live one stuck in one call.
-                result = await asyncio.wait_for(
-                    handler(payloadModel, task.attemptCount),
-                    timeout=self._taskExecutionTimeoutSeconds,
+                try:
+                    payloadModel = validatePayload(task.taskType, task.payload)
+                    handler = getHandler(self._handlerRegistry, task.taskType)
+                    # Bounds a single handler invocation so a hung handler
+                    # can never occupy this claim loop forever - a different
+                    # safety net from the lease (ADR 0003), which protects
+                    # against a dead *worker*, not a live one stuck in one
+                    # call.
+                    result = await self._runWhileHoldingLease(
+                        asyncio.wait_for(
+                            handler(payloadModel, task.attemptCount),
+                            timeout=self._taskExecutionTimeoutSeconds,
+                        ),
+                        task,
+                    )
+                except LeaseLostError:
+                    raise
+                except Exception as exc:
+                    await self._recordFailure(
+                        taskRepository, attemptRepository, task, attempt, exc, logContext
+                    )
+                else:
+                    await self._recordSuccess(
+                        taskRepository, attemptRepository, task, attempt, result, logContext
+                    )
+            except LeaseLostError:
+                await self._abandonAttempt(session, attemptRepository, task, logContext)
+
+    async def _runWhileHoldingLease(
+        self, execution: Coroutine[Any, Any, dict[str, object]], claim: TaskRecord
+    ) -> dict[str, object]:
+        """Run ``execution`` while renewing ``claim``'s lease alongside it.
+
+        If the lease is lost first, cancels ``execution`` and raises
+        LeaseLostError. Renewal shares the event loop with the handler, so
+        a handler that blocks the loop also blocks renewal.
+        """
+        handlerTask = asyncio.create_task(execution)
+        renewalTask = asyncio.create_task(self._renewUntilLost(claim))
+        try:
+            await asyncio.wait({handlerTask, renewalTask}, return_when=asyncio.FIRST_COMPLETED)
+            if handlerTask.done():
+                return handlerTask.result()
+            raise LeaseLostError(claim.id)
+        finally:
+            handlerTask.cancel()
+            renewalTask.cancel()
+            await asyncio.gather(handlerTask, renewalTask, return_exceptions=True)
+
+    async def _renewUntilLost(self, claim: TaskRecord) -> None:
+        """Return once ``claim`` is no longer held, or can't be confirmed
+        as held before its lease runs out.
+        """
+        loop = asyncio.get_running_loop()
+        interval = self._leaseSeconds / LEASE_RENEWALS_PER_LEASE
+        # claimNextTasks always sets leaseExpiresAt.
+        assert claim.leaseExpiresAt is not None
+        deadline = loop.time() + (claim.leaseExpiresAt - datetime.now(UTC)).total_seconds()
+        while True:
+            await asyncio.sleep(min(interval, max(0.0, deadline - loop.time())))
+            attemptedAt = loop.time()
+            if attemptedAt >= deadline:
+                return
+            try:
+                async with asyncio.timeout_at(deadline), self._sessionFactory() as session:
+                    isHeld = await TaskRepository(session).renewLease(claim, self._leaseSeconds)
+            except Exception:
+                logger.warning(
+                    "Lease renewal failed, will retry until the lease runs out",
+                    exc_info=True,
+                    extra={"task_id": str(claim.id), "worker_id": self._workerId},
                 )
-            except Exception as exc:
-                await self._recordFailure(
-                    taskRepository, attemptRepository, task, attempt, exc, logContext
-                )
-            else:
-                await self._recordSuccess(
-                    taskRepository, attemptRepository, task, attempt, result, logContext
-                )
+                continue
+            if not isHeld:
+                return
+            deadline = attemptedAt + self._leaseSeconds
+
+    async def _abandonAttempt(
+        self,
+        session: AsyncSession,
+        attemptRepository: TaskAttemptRepository,
+        task: TaskRecord,
+        logContext: dict[str, object],
+    ) -> None:
+        """Record nothing on the task, which may belong to another worker
+        by now; only close this attempt if recovery hasn't already.
+        """
+        await attemptRepository.closeOrphanedAttempt(
+            task.id, task.totalAttemptCount, datetime.now(UTC)
+        )
+        await session.commit()
+        logger.warning("Lease lost, abandoned task attempt", extra=logContext)
 
     async def _recordSuccess(
         self,

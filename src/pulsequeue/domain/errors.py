@@ -65,6 +65,17 @@ class PermanentTaskError(PulseQueueError):
     """
 
 
+class LeaseLostError(PulseQueueError):
+    """A worker tried to record a result for a claim it no longer holds:
+    its lease expired and the task was recovered, and possibly claimed
+    again (ADR 0003). The worker must abandon the attempt.
+    """
+
+    def __init__(self, taskId: object) -> None:
+        self.taskId = taskId
+        super().__init__(f"Lease lost for task: {taskId!r}")
+
+
 class UnauthorizedError(PulseQueueError):
     """A request to an administrative endpoint had no valid admin token.
 
